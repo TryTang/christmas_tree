@@ -1,0 +1,786 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Gesture Controlled Christmas Tree</title>
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Ma+Shan+Zheng&display=swap');
+        body { 
+            margin: 0; 
+            overflow: hidden; 
+            background: radial-gradient(circle at center, #8b6b5a 0%, #3a1f18 100%);
+            font-family: sans-serif; 
+        }
+        #canvas-container { width: 100vw; height: 100vh; position: absolute; top: 0; left: 0; z-index: 1; }
+        #video-container {
+            position: absolute;
+            bottom: 20px;
+            left: 20px;
+            width: 240px;
+            height: 180px;
+            z-index: 2;
+            border: 2px solid rgba(255, 215, 0, 0.5);
+            border-radius: 10px;
+            overflow: hidden;
+            transform: scaleX(-1); /* Mirror the video */
+        }
+        #input_video { width: 100%; height: 100%; object-fit: cover; }
+        #ui-container { position: absolute; top: 0; left: 0; width: 100%; z-index: 3; pointer-events: none; }
+        #brand { position: absolute; top: 12px; left: 16px; font-family: 'Ma Shan Zheng', cursive; font-size: 42px; line-height: 1; background: linear-gradient(90deg, #ffd77a, #ffc766, #ff9866); -webkit-background-clip: text; background-clip: text; color: transparent; text-shadow: 0 0 8px rgba(212,175,55,0.6), 0 0 20px rgba(255,180,60,0.3); animation: shimmer 3s linear infinite; }
+        @keyframes shimmer { 0% { background-position: 0% 50%; } 100% { background-position: 200% 50%; } }
+        #file-input { display: none; }
+        
+        .loading {
+            position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%);
+            color: #D4AF37; font-size: 24px; pointer-events: none; z-index: 10;
+            transition: opacity 0.5s;
+        }
+    </style>
+    <!-- MediaPipe Dependencies -->
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/control_utils/control_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+    
+    <!-- Tween.js -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/tween.js/18.6.4/tween.umd.js"></script>
+</head>
+<body>
+    <div id="ui-container"><div id="brand">汪书桓</div></div>
+    
+    <div id="video-container">
+        <video id="input_video"></video>
+    </div>
+    
+    <div id="canvas-container"></div>
+
+    <script type="importmap">
+        {
+            "imports": {
+                "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+                "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+            }
+        }
+    </script>
+
+    <script type="module">
+        import * as THREE from 'three';
+        import { PMREMGenerator } from 'three';
+        import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+        import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+        import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+        import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+        import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+
+        // --- Configuration ---
+        const CONFIG = {
+            particleCount: 1500,
+            treeHeight: 40,
+            treeRadius: 15,
+            colors: [0x2F5233, 0xD4AF37, 0xB03060, 0xFFFFFF], // Green, Gold, Red, White
+            scatterRadius: 60
+        };
+
+        let scene, camera, renderer, composer, controls;
+        let particles = []; // Stores data for each particle
+        let photoMeshes = [];
+        let instancedMeshSphere, instancedMeshBox;
+        let cursorMesh;
+        let raycaster = new THREE.Raycaster();
+        let mouse = new THREE.Vector2();
+        let dummy = new THREE.Object3D();
+        let dustGroup;
+        let dustGeometry;
+        let dustMaterial;
+        let dustPoints;
+        let dustVelocities = [];
+        let haloSprite;
+        
+        // State Management
+        const STATE = {
+            TREE: 'tree',
+            SCATTER: 'scatter',
+            ZOOM: 'zoom'
+        };
+        let currentState = STATE.TREE;
+        let isTransitioning = false;
+        let targetPhoto = null;
+
+        // MediaPipe Variables
+        let hands;
+        let cameraUtils;
+        let lastGesture = null;
+        let handRotationStart = 0;
+        let sceneRotationStart = 0;
+        let isRotating = false;
+        let isPinching = false;
+
+        // Textures
+        let photoTextures = [];
+        const loader = new THREE.TextureLoader();
+        const BLESSINGS = ["平平安安", "圣诞快乐", "顺利上岸", "心想事成"];
+        
+        // Default texture if none uploaded
+        const defaultTexture = new THREE.CanvasTexture(createPlaceholderCanvas());
+
+        function createPlaceholderCanvas(text) {
+            const canvas = document.createElement('canvas');
+            canvas.width = 512; canvas.height = 384; // 4:3 aspect ratio
+            const ctx = canvas.getContext('2d');
+            
+            // Card Background (Paper texture feel)
+            const gradient = ctx.createLinearGradient(0, 0, 512, 384);
+            gradient.addColorStop(0, '#fff1eb');
+            gradient.addColorStop(1, '#ace0f9');
+            ctx.fillStyle = gradient;
+            ctx.fillRect(0, 0, 512, 384);
+            
+            // Border
+            ctx.strokeStyle = '#D4AF37';
+            ctx.lineWidth = 20;
+            ctx.strokeRect(10, 10, 492, 364);
+            
+            // Text
+            ctx.fillStyle = '#B03060';
+            ctx.font = 'bold 80px "Microsoft YaHei", sans-serif';
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            ctx.shadowColor = "rgba(0, 0, 0, 0.3)";
+            ctx.shadowBlur = 10;
+            ctx.fillText(text || '美好回忆', 256, 192);
+            
+            return canvas;
+        }
+
+        // --- Initialization ---
+        init();
+        animate();
+        initMediaPipe();
+
+        function init() {
+            const container = document.getElementById('canvas-container');
+
+            // Scene
+            scene = new THREE.Scene();
+            scene.fog = new THREE.FogExp2(0x3a1f18, 0.008);
+
+            // Camera
+            camera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 0.1, 1000);
+            camera.position.set(0, 20, 60);
+            camera.lookAt(0, 15, 0);
+
+            // Renderer
+            renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+            renderer.setPixelRatio(window.devicePixelRatio);
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            renderer.toneMapping = THREE.ACESFilmicToneMapping;
+            renderer.toneMappingExposure = 2.53;
+            container.appendChild(renderer.domElement);
+
+            const pmremGenerator = new PMREMGenerator(renderer);
+            const envTexture = pmremGenerator.fromScene(new RoomEnvironment(), 0.04).texture;
+            scene.environment = envTexture;
+
+            // Post-processing (Bloom)
+            const renderScene = new RenderPass(scene, camera);
+            // Increase threshold so only very bright things (emissive gold) glow. 
+            // Cards are standard material now, so they won't reach this threshold easily.
+            const bloomPass = new UnrealBloomPass(new THREE.Vector2(window.innerWidth, window.innerHeight), 1.5, 0.4, 0.85);
+            bloomPass.threshold = 0.8; 
+            bloomPass.strength = 1.35;
+            bloomPass.radius = 0.5;
+
+            composer = new EffectComposer(renderer);
+            composer.addPass(renderScene);
+            composer.addPass(bloomPass);
+
+            // Lights - Cinematic Warmth Setup
+            // 1. Global Warm Ambient - lifts the shadows
+            const ambientLight = new THREE.AmbientLight(0xffccaa, 2.75);
+            scene.add(ambientLight);
+            
+            // 2. Top Warm Wash - Soft general light from above
+            const topLight = new THREE.DirectionalLight(0xffddaa, 3.85);
+            topLight.position.set(0, 50, 0);
+            scene.add(topLight);
+
+            // 3. Surrounding Warm Glow (3 Point Lights for "wrapped in light" feel)
+            const glowColor = 0xffaa00; // Golden Orange
+            const glowIntensity = 1650;
+            const glowDistance = 120;
+            
+            const light1 = new THREE.PointLight(glowColor, glowIntensity, glowDistance);
+            light1.position.set(30, 20, 30);
+            scene.add(light1);
+
+            const light2 = new THREE.PointLight(glowColor, glowIntensity, glowDistance);
+            light2.position.set(-30, 20, 30);
+            scene.add(light2);
+
+            const light3 = new THREE.PointLight(glowColor, glowIntensity, glowDistance);
+            light3.position.set(0, 20, -40); // Back light
+            scene.add(light3);
+            
+            // 4. Bottom Up Lighting - Magical glow from base
+            const bottomLight = new THREE.PointLight(0xffd700, 880, 60);
+            bottomLight.position.set(0, -15, 0);
+            scene.add(bottomLight);
+
+            // Cursor
+            const cursorGeo = new THREE.SphereGeometry(0.5, 16, 16);
+            const cursorMat = new THREE.MeshBasicMaterial({ color: 0x00ffff, transparent: true, opacity: 0.8 });
+            cursorMesh = new THREE.Mesh(cursorGeo, cursorMat);
+            cursorMesh.visible = false;
+            scene.add(cursorMesh);
+
+            // Create Elements
+            createParticles();
+            createPhotoPlaceholders(10); // Start with 10 placeholders
+            createDustField();
+            createHalo();
+
+            // Event Listeners
+            window.addEventListener('resize', onWindowResize);
+            
+            const fileInput = document.getElementById('file-input');
+            if (fileInput) fileInput.addEventListener('change', handleFileUpload);
+            
+            
+        }
+
+        function createParticles() {
+            // Geometries
+            const sphereGeo = new THREE.SphereGeometry(0.25, 24, 24);
+            const boxGeo = new THREE.BoxGeometry(0.5, 0.5, 0.5);
+            
+            // Materials
+            const matGreen = new THREE.MeshStandardMaterial({ color: CONFIG.colors[0], roughness: 0.3, metalness: 0.1 });
+            const matGold = new THREE.MeshStandardMaterial({ 
+                color: 0xFFD700, 
+                roughness: 0.0, 
+                metalness: 1.0, 
+                emissive: 0x443300,
+                emissiveIntensity: 0.5
+            });
+            const matRed = new THREE.MeshStandardMaterial({ color: CONFIG.colors[2], roughness: 0.3, metalness: 0.2 });
+            matGold.envMapIntensity = 1.5;
+            matGreen.envMapIntensity = 0.6;
+            matRed.envMapIntensity = 0.6;
+
+            // Create InstancedMeshes
+            // We'll split particles into groups for visual variety
+            // Group 1: Green Spheres (Leaves/Bulbs)
+            // Group 2: Gold/Red Ornaments
+            
+            // For simplicity in single file, let's use one array of generic objects to track logic
+            // and update InstancedMeshes accordingly.
+            
+            const totalDecor = CONFIG.particleCount;
+            instancedMeshSphere = new THREE.InstancedMesh(sphereGeo, matGreen, totalDecor);
+            instancedMeshBox = new THREE.InstancedMesh(boxGeo, matGold, totalDecor); // Using Gold for boxes (gifts/ornaments)
+            
+            // We need to color individual instances for the sphere mesh to mix green and red
+            // InstancedMesh supports per-instance color
+            
+            scene.add(instancedMeshSphere);
+            scene.add(instancedMeshBox);
+
+            for (let i = 0; i < totalDecor; i++) {
+                const isBox = Math.random() > 0.9;
+                const meshType = isBox ? 'box' : 'sphere';
+                
+                // Tree State Calculation (Cone)
+                const y = Math.random() * CONFIG.treeHeight; // 0 to 40
+                const relY = 1 - (y / CONFIG.treeHeight); // 1 at bottom, 0 at top
+                const radiusAtY = relY * CONFIG.treeRadius;
+                const theta = Math.random() * Math.PI * 2;
+                const r = Math.sqrt(Math.random()) * radiusAtY; // Uniform distribution in circle
+                
+                const treePos = new THREE.Vector3(
+                    r * Math.cos(theta),
+                    y,
+                    r * Math.sin(theta)
+                );
+
+                // Scatter State Calculation
+                const scatterPos = new THREE.Vector3(
+                    (Math.random() - 0.5) * CONFIG.scatterRadius,
+                    (Math.random() - 0.5) * CONFIG.scatterRadius + 20,
+                    (Math.random() - 0.5) * CONFIG.scatterRadius
+                );
+
+                particles.push({
+                    id: i,
+                    type: meshType,
+                    currentPos: treePos.clone(),
+                    treePos: treePos,
+                    scatterPos: scatterPos,
+                    rotation: new THREE.Euler(Math.random(), Math.random(), Math.random()),
+                    scale: 0.6 + Math.random() * 0.6,
+                    color: Math.random() > 0.8 ? new THREE.Color(CONFIG.colors[2]) : (Math.random() > 0.5 ? new THREE.Color(CONFIG.colors[1]) : new THREE.Color(CONFIG.colors[0]))
+                });
+                
+                // Initialize colors for spheres
+                if (meshType === 'sphere') {
+                    instancedMeshSphere.setColorAt(i, particles[i].color);
+                } else {
+                    instancedMeshBox.setColorAt(i, particles[i].color);
+                }
+            }
+            instancedMeshSphere.instanceColor.needsUpdate = true;
+            instancedMeshBox.instanceColor.needsUpdate = true;
+        }
+
+        function createGlowTexture(size = 64) {
+            const c = document.createElement('canvas');
+            c.width = size; c.height = size;
+            const ctx = c.getContext('2d');
+            const g = ctx.createRadialGradient(size/2, size/2, 0, size/2, size/2, size/2);
+            g.addColorStop(0, 'rgba(255,255,255,1)');
+            g.addColorStop(1, 'rgba(255,255,255,0)');
+            ctx.fillStyle = g;
+            ctx.fillRect(0,0,size,size);
+            const t = new THREE.CanvasTexture(c);
+            t.needsUpdate = true;
+            return t;
+        }
+
+        function createDustField() {
+            dustGroup = new THREE.Group();
+            const count = 1800;
+            dustGeometry = new THREE.BufferGeometry();
+            const positions = new Float32Array(count * 3);
+            const glowTex = createGlowTexture(64);
+            for (let i = 0; i < count; i++) {
+                const x = (Math.random() - 0.5) * 200;
+                const y = (Math.random() - 0.2) * 140;
+                const z = (Math.random() - 0.5) * 200;
+                positions[i*3] = x;
+                positions[i*3+1] = y;
+                positions[i*3+2] = z;
+                dustVelocities.push({vx: (Math.random()-0.5)*0.006, vy: (Math.random()-0.5)*0.004, vz: (Math.random()-0.5)*0.006});
+            }
+            dustGeometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+            dustMaterial = new THREE.PointsMaterial({
+                map: glowTex,
+                size: 1.6,
+                sizeAttenuation: true,
+                transparent: true,
+                opacity: 0.5,
+                color: new THREE.Color(0xfff1d6),
+                blending: THREE.AdditiveBlending,
+                depthWrite: false
+            });
+            dustPoints = new THREE.Points(dustGeometry, dustMaterial);
+            dustGroup.add(dustPoints);
+            scene.add(dustGroup);
+        }
+
+        function createHalo() {
+            const tex = createGlowTexture(128);
+            const mat = new THREE.SpriteMaterial({
+                map: tex,
+                color: 0xFFD700,
+                transparent: true,
+                blending: THREE.AdditiveBlending,
+                depthWrite: false,
+                opacity: 0.85
+            });
+            haloSprite = new THREE.Sprite(mat);
+            haloSprite.scale.set(16,16,1);
+            haloSprite.position.set(0, CONFIG.treeHeight + 3, 0);
+            scene.add(haloSprite);
+        }
+
+        function createPhotoPlaceholders(count) {
+            // Remove old photos if any
+            photoMeshes.forEach(m => scene.remove(m));
+            photoMeshes = [];
+
+            const geometry = new THREE.PlaneGeometry(4, 3);
+            
+            for(let i=0; i<count; i++) {
+                // Use uploaded texture or default with random blessing
+                let tex;
+                if (photoTextures.length > 0) {
+                    tex = photoTextures[i % photoTextures.length];
+                } else {
+                    const blessing = BLESSINGS[i % BLESSINGS.length];
+                    tex = new THREE.CanvasTexture(createPlaceholderCanvas(blessing));
+                }
+
+                const mat = new THREE.MeshStandardMaterial({ 
+                    map: tex, 
+                    side: THREE.DoubleSide,
+                    transparent: true,
+                    opacity: 0.85,
+                    roughness: 0.65,
+                    metalness: 0.0,
+                    envMapIntensity: 0.0,
+                    color: 0xdddddd
+                });
+                const mesh = new THREE.Mesh(geometry, mat);
+                
+                // Tree Pos (Outer spiral)
+                const y = (i / count) * CONFIG.treeHeight * 0.8 + 5;
+                const relY = 1 - (y / CONFIG.treeHeight);
+                const r = relY * CONFIG.treeRadius + 2; // Slightly outside
+                const theta = i * 1.5; // Spiral
+                
+                const treePos = new THREE.Vector3(
+                    r * Math.cos(theta),
+                    y,
+                    r * Math.sin(theta)
+                );
+                
+                // Scatter Pos
+                const scatterPos = new THREE.Vector3(
+                    (Math.random() - 0.5) * CONFIG.scatterRadius * 1.2,
+                    (Math.random() - 0.5) * CONFIG.scatterRadius + 20,
+                    (Math.random() - 0.5) * CONFIG.scatterRadius * 0.8 + 10
+                );
+
+                mesh.userData = {
+                    treePos: treePos,
+                    scatterPos: scatterPos,
+                    currentPos: treePos.clone(),
+                    originalScale: new THREE.Vector3(1,1,1)
+                };
+                
+                mesh.position.copy(treePos);
+                mesh.lookAt(0, y, 0);
+                
+                scene.add(mesh);
+                photoMeshes.push(mesh);
+            }
+        }
+
+        function handleFileUpload(event) {
+            const files = event.target.files;
+            if (files.length === 0) return;
+
+            photoTextures = []; // Clear old
+            let loadedCount = 0;
+
+            for (let i = 0; i < files.length; i++) {
+                const reader = new FileReader();
+                reader.onload = function(e) {
+                    const img = new Image();
+                    img.src = e.target.result;
+                    const tex = new THREE.Texture(img);
+                    img.onload = () => { 
+                        tex.needsUpdate = true; 
+                        photoTextures.push(tex);
+                        loadedCount++;
+                        if (loadedCount === files.length) {
+                            createPhotoPlaceholders(Math.max(files.length, 10));
+                            transitionTo(currentState); // Re-apply positions
+                        }
+                    };
+                };
+                reader.readAsDataURL(files[i]);
+            }
+        }
+
+        function updateParticles() {
+            let sphereIdx = 0;
+            let boxIdx = 0;
+
+            particles.forEach((p, i) => {
+                dummy.position.copy(p.currentPos);
+                dummy.rotation.copy(p.rotation);
+                dummy.scale.setScalar(p.scale || 1);
+                dummy.rotation.x += 0.01;
+                dummy.rotation.y += 0.01;
+                dummy.updateMatrix();
+
+                if (p.type === 'sphere') {
+                    instancedMeshSphere.setMatrixAt(i, dummy.matrix);
+                } else {
+                    instancedMeshBox.setMatrixAt(i, dummy.matrix);
+                }
+            });
+
+            instancedMeshSphere.instanceMatrix.needsUpdate = true;
+            instancedMeshBox.instanceMatrix.needsUpdate = true;
+            
+            // Update Photos
+            photoMeshes.forEach(mesh => {
+                // look at camera if scattered
+                if (currentState === STATE.SCATTER || currentState === STATE.ZOOM) {
+                    mesh.lookAt(camera.position);
+                } else {
+                     // In tree mode, they face outward, handled by transition or initial set
+                     // But let's just make them always look at camera for readability for now, 
+                     // or maybe look at center in Tree mode?
+                     // Let's make them look at center + PI (outward) in Tree mode
+                     if (!isTransitioning) {
+                         const target = new THREE.Vector3(0, mesh.position.y, 0);
+                         mesh.lookAt(target);
+                         mesh.rotateY(Math.PI); // Face out
+                     }
+                }
+            });
+        }
+
+        // --- Transitions ---
+        function transitionTo(newState, targetMesh = null) {
+            if (currentState === newState && newState !== STATE.ZOOM) return;
+            if (newState === STATE.ZOOM && targetMesh === targetPhoto) return;
+
+            currentState = newState;
+            isTransitioning = true;
+            
+            const duration = 1500;
+
+            // 1. Particles Transition
+            particles.forEach(p => {
+                const target = (newState === STATE.TREE) ? p.treePos : p.scatterPos;
+                
+                new TWEEN.Tween(p.currentPos)
+                    .to({ x: target.x, y: target.y, z: target.z }, duration)
+                    .easing(TWEEN.Easing.Cubic.InOut)
+                    .start();
+            });
+
+            // 2. Photos Transition
+            photoMeshes.forEach(mesh => {
+                let targetPos;
+                let targetScale = { x: 1, y: 1, z: 1 };
+
+                if (newState === STATE.ZOOM && mesh === targetMesh) {
+                    // Zoom this photo to center
+                    const dir = camera.position.clone().sub(new THREE.Vector3(0, 15, 0)).normalize();
+                    targetPos = camera.position.clone().sub(dir.multiplyScalar(10)); // 10 units in front of camera
+                    targetScale = { x: 3, y: 3, z: 3 };
+                    targetPhoto = mesh;
+                } else {
+                    // Normal logic
+                    targetPos = (newState === STATE.TREE) ? mesh.userData.treePos : mesh.userData.scatterPos;
+                }
+
+                new TWEEN.Tween(mesh.position)
+                    .to({ x: targetPos.x, y: targetPos.y, z: targetPos.z }, duration)
+                    .easing(TWEEN.Easing.Cubic.InOut)
+                    .start();
+                    
+                new TWEEN.Tween(mesh.scale)
+                    .to(targetScale, duration)
+                    .easing(TWEEN.Easing.Cubic.InOut)
+                    .start();
+            });
+            
+            // Reset camera if needed (optional)
+            // if (newState === STATE.TREE) ...
+
+            setTimeout(() => {
+                isTransitioning = false;
+            }, duration);
+        }
+
+
+        // --- MediaPipe Integration ---
+        function initMediaPipe() {
+            const videoElement = document.getElementById('input_video');
+            
+            if (!window.Hands || !window.Camera) {
+                console.error("MediaPipe libraries not loaded yet. Waiting...");
+                setTimeout(initMediaPipe, 500);
+                return;
+            }
+
+            hands = new window.Hands({locateFile: (file) => {
+                return `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`;
+            }});
+            
+            hands.setOptions({
+                maxNumHands: 1,
+                modelComplexity: 1,
+                minDetectionConfidence: 0.5,
+                minTrackingConfidence: 0.5
+            });
+            
+            hands.onResults(onResults);
+            
+            cameraUtils = new window.Camera(videoElement, {
+                onFrame: async () => {
+                    await hands.send({image: videoElement});
+                },
+                width: 320,
+                height: 240
+            });
+            cameraUtils.start();
+        }
+
+        function onResults(results) {
+            if (!results.multiHandLandmarks || results.multiHandLandmarks.length === 0) {
+                cursorMesh.visible = false;
+                return;
+            }
+            
+            const landmarks = results.multiHandLandmarks[0];
+            updateCursor(landmarks);
+            detectGesture(landmarks);
+        }
+
+        function updateCursor(landmarks) {
+            // Use Index Finger Tip (8) for cursor
+            const indexTip = landmarks[8];
+            
+            // Map to Normalized Device Coordinates (NDC)
+            // MediaPipe: x [0,1] (left-right), y [0,1] (top-bottom)
+            // Three.js: x [-1,1] (left-right), y [-1,1] (bottom-top)
+            // Video is mirrored via CSS, but coordinates are from source.
+            // Source: Right Hand -> Left side of image (x ~ 0).
+            // CSS Mirror: Visual Right.
+            // We want Cursor to be at Visual Right (x=1).
+            // So if x=0 (Source Left), Visual X should be 1.
+            // mouse.x = (1 - x) * 2 - 1 = (1 - 0) * 2 - 1 = 1. Correct.
+            
+            mouse.x = (1 - indexTip.x) * 2 - 1;
+            mouse.y = -(indexTip.y) * 2 + 1;
+            
+            // Update Cursor Mesh Position
+            // We want the cursor to float in front of the camera or interact with the scene
+            const vector = new THREE.Vector3(mouse.x, mouse.y, 0.5);
+            vector.unproject(camera);
+            const dir = vector.sub(camera.position).normalize();
+            const distance = 40; // Fixed distance from camera
+            const pos = camera.position.clone().add(dir.multiplyScalar(distance));
+            
+            cursorMesh.position.copy(pos);
+            cursorMesh.visible = true;
+        }
+
+        function detectGesture(landmarks) {
+            // Helper to get finger state (extended or not)
+            // Tips: 4, 8, 12, 16, 20
+            // Pips: 2, 6, 10, 14, 18
+            // MCPs: 1, 5, 9, 13, 17
+            
+            const fingersOpen = [
+                isFingerOpen(landmarks, 8, 6), // Index
+                isFingerOpen(landmarks, 12, 10), // Middle
+                isFingerOpen(landmarks, 16, 14), // Ring
+                isFingerOpen(landmarks, 20, 18) // Pinky
+            ];
+            
+            const openCount = fingersOpen.filter(Boolean).length;
+            
+            // Pinch Detection (Thumb + Index)
+            const pinchDist = distance(landmarks[4], landmarks[8]);
+            const isNowPinching = pinchDist < 0.08; // Threshold
+
+            // 1. Grab / Pinch (Highest Priority for interaction)
+            if (isNowPinching) {
+                if (!isPinching) { // On Pinch Start
+                    isPinching = true;
+                    cursorMesh.material.color.set(0xff0000); // Red when pinching
+                    
+                    if (currentState === STATE.SCATTER) {
+                        // Raycast to find photo
+                        raycaster.setFromCamera(mouse, camera);
+                        const intersects = raycaster.intersectObjects(photoMeshes);
+                        
+                        if (intersects.length > 0) {
+                            console.log('Gesture: PINCH -> Zoom Photo');
+                            transitionTo(STATE.ZOOM, intersects[0].object);
+                            lastGesture = 'PINCH';
+                        } else {
+                            // Maybe zoom random if nothing hit? Or just do nothing?
+                            // User requirement: "Grab... enter photo zoom".
+                            // Let's stick to raycast for precision, fallback to random if user "grabs" empty space?
+                            // No, precise is better. But if they grab "air", maybe nothing happens.
+                        }
+                    }
+                }
+            } else {
+                isPinching = false;
+                cursorMesh.material.color.set(0x00ffff); // Cyan when idle
+            }
+
+            // 2. Fist (All closed)
+            if (openCount === 0 && !isNowPinching) {
+                if (lastGesture !== 'FIST') {
+                    console.log('Gesture: FIST -> Tree State');
+                    transitionTo(STATE.TREE);
+                    lastGesture = 'FIST';
+                }
+            }
+            
+            // 3. Open Hand (All open)
+            else if (openCount >= 4) {
+                // Check if it's just open or rotation intent
+                // For rotation, we check movement, but let's just switch state first
+                if (lastGesture !== 'OPEN' && currentState !== STATE.SCATTER && currentState !== STATE.ZOOM) {
+                    console.log('Gesture: OPEN -> Scatter State');
+                    transitionTo(STATE.SCATTER);
+                    lastGesture = 'OPEN';
+                }
+                
+                // Rotation Logic (only in Scatter state)
+                if (currentState === STATE.SCATTER) {
+                    const handX = landmarks[9].x; // Middle finger MCP
+                    if (!isRotating) {
+                        isRotating = true;
+                        handRotationStart = handX;
+                        sceneRotationStart = scene.rotation.y;
+                    } else {
+                        const delta = (handX - handRotationStart) * 5; // Sensitivity
+                        // Invert delta because of mirroring? 
+                        // Source Move Right (x increases) -> Visual Move Left.
+                        // We want natural feel. 
+                        scene.rotation.y = sceneRotationStart - delta; 
+                    }
+                }
+            } else {
+                isRotating = false; // Reset rotation if hand shape changes
+            }
+        }
+
+        function isFingerOpen(landmarks, tipIdx, pipIdx) {
+            return landmarks[tipIdx].y < landmarks[pipIdx].y; // Assuming hand is upright
+        }
+        
+        function distance(p1, p2) {
+            return Math.sqrt(Math.pow(p1.x - p2.x, 2) + Math.pow(p1.y - p2.y, 2));
+        }
+
+        // --- Loop ---
+        function animate(time) {
+            requestAnimationFrame(animate);
+            TWEEN.update(time);
+            updateParticles();
+            if (dustGeometry) {
+                const pos = dustGeometry.attributes.position.array;
+                for (let i = 0; i < dustVelocities.length; i++) {
+                    const idx = i*3;
+                    pos[idx] += dustVelocities[i].vx;
+                    pos[idx+1] += dustVelocities[i].vy;
+                    pos[idx+2] += dustVelocities[i].vz;
+                    if (pos[idx] > 220 || pos[idx] < -220) dustVelocities[i].vx *= -1;
+                    if (pos[idx+1] > 160 || pos[idx+1] < -160) dustVelocities[i].vy *= -1;
+                    if (pos[idx+2] > 220 || pos[idx+2] < -220) dustVelocities[i].vz *= -1;
+                }
+                dustGeometry.attributes.position.needsUpdate = true;
+                if (dustGroup) dustGroup.rotation.y += 0.0008;
+            }
+            
+            // Subtle rotation for tree
+            if (currentState === STATE.TREE && !isRotating) {
+                scene.rotation.y += 0.001;
+            }
+            
+            composer.render();
+        }
+
+        function onWindowResize() {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            composer.setSize(window.innerWidth, window.innerHeight);
+        }
+    </script>
+</body>
+</html>
